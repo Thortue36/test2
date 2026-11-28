@@ -1,0 +1,78 @@
+name: Build TriangleCraft
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 25
+
+      # On reprend les fichiers de build OFFICIELS de Fabric pour la 26.3 (versions de Loom,
+      # Gradle, Loader, Fabric API...) au lieu de les ecrire a la main.
+      - name: Recuperer le template Fabric 26.3
+        run: |
+          git clone --depth 1 --branch 26.3 https://github.com/FabricMC/fabric-example-mod /tmp/tpl \
+            || git clone --depth 1 https://github.com/FabricMC/fabric-example-mod /tmp/tpl
+          cp /tmp/tpl/build.gradle /tmp/tpl/gradle.properties /tmp/tpl/settings.gradle .
+          cp /tmp/tpl/gradlew /tmp/tpl/gradlew.bat .
+          cp -r /tmp/tpl/gradle .
+          chmod +x gradlew
+          sed -i 's/^archives_base_name *=.*/archives_base_name=trianglecraft/; s/^mod_version *=.*/mod_version=1.2.1/' gradle.properties
+          echo "----- gradle.properties -----"; cat gradle.properties
+          echo "----- build.gradle -----"; cat build.gradle
+          grep -q "fabric-api" build.gradle || { echo "::error::Le template n'inclut pas Fabric API : le mod en a besoin"; exit 1; }
+
+      # Range chaque fichier a sa place, QUEL QUE SOIT l'endroit ou il a ete envoye
+      # (a plat a la racine du depot ou dans les bons dossiers).
+      - name: Ranger les fichiers aux bons endroits
+        run: |
+          if grep -q "splitEnvironmentSourceSets" build.gradle; then CLIENT_DIR=src/client/java; else CLIENT_DIR=src/main/java; fi
+          echo "Code client dans : $CLIENT_DIR"
+          mkdir -p tmp_sort src/main/java/trianglecraft "$CLIENT_DIR/trianglecraft/client" src/main/resources
+          for f in Triangulator PackBuilder Config BevelGeometry TriangleCraftPreLaunch RoundedModels Settings Diag TriangleCraftClient; do
+            p=$(grep -rl --include="$f.java" "TRIANGLECRAFT-BUILD 1.2.1" . 2>/dev/null | grep -v -e "^./tmp_sort" -e "^./build" -e "^./.git/" | head -n 1)
+            if [ -n "$p" ]; then cp "$p" "tmp_sort/$f.java"; else echo "::error::$f.java est absent ou d'une ANCIENNE version : renvoie sur GitHub le $f.java du zip 1.2.1"; exit 1; fi
+          done
+          p=$(find . -name fabric.mod.json -not -path "./tmp_sort/*" -not -path "./build/*" -not -path "./.git/*" | head -n 1)
+          [ -n "$p" ] && cp "$p" tmp_sort/fabric.mod.json || { echo "::error::fabric.mod.json manquant"; exit 1; }
+          # on vide les anciens emplacements pour eviter les doublons
+          rm -rf src/main/java/trianglecraft src/client
+          mkdir -p src/main/java/trianglecraft "$CLIENT_DIR/trianglecraft/client" src/main/resources
+          for f in Triangulator PackBuilder Config BevelGeometry TriangleCraftPreLaunch; do mv "tmp_sort/$f.java" src/main/java/trianglecraft/; done
+          for f in RoundedModels Settings Diag TriangleCraftClient; do mv "tmp_sort/$f.java" "$CLIENT_DIR/trianglecraft/client/"; done
+          mv tmp_sort/fabric.mod.json src/main/resources/fabric.mod.json
+          rm -f Triangulator.java PackBuilder.java Config.java BevelGeometry.java TriangleCraftPreLaunch.java RoundedModels.java Settings.java Diag.java TriangleCraftClient.java fabric.mod.json
+          rmdir tmp_sort
+          echo "----- fichiers du projet -----"
+          find src -type f | sort
+
+      - name: Compiler
+        run: ./gradlew build --no-daemon --stacktrace
+
+      - name: Verifier le contenu du jar
+        run: |
+          ls -la build/libs
+          for j in build/libs/*.jar; do
+            case "$j" in *-sources.jar) continue;; esac
+            echo "----- contenu de $j -----"
+            unzip -l "$j"
+            for need in fabric.mod.json trianglecraft/PackBuilder.class trianglecraft/BevelGeometry.class trianglecraft/client/RoundedModels.class trianglecraft/client/Settings.class trianglecraft/client/Diag.class trianglecraft/client/TriangleCraftClient.class; do
+              unzip -l "$j" | grep -q "$need" || { echo "::error::$need absent du jar"; exit 1; }
+            done
+          done
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: trianglecraft-jar
+          path: |
+            build/libs/*.jar
+            !build/libs/*-sources.jar
+    - name: Grant execute permission for gradlew
+      run: chmod +x gradlew
+    - name: Build with Gradle
+      run: ./gradlew build
